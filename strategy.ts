@@ -31,16 +31,16 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   devSoldSizeMult: 0.50,
   devSoldMaxBundler: 0.35,
   devSoldMinRetention: 0.55,
-  stakeB50Sol: 0.14,
-  stakeT75Sol: 0.11,
-  stakeKothSol: 0.12,
+  stakeB50Sol: 0.12,
+  stakeT75Sol: 0.10,
+  stakeKothSol: 0.11,
   buySlippageBps: 700,
   tpPct: 0.20,
   slPct: 0.14,
   maxHoldSlots: 900,
-  baseTargetReturn: 0.0015,
-  maxTargetReturn: 0.0033,
-  recoverTargetReturn: 0.0030,
+  baseTargetReturn: 0.0013,
+  maxTargetReturn: 0.0028,
+  recoverTargetReturn: 0.0028,
   oddHourOffset: 0.0000015,
   trimStartSec: 3360,
   trimEndSec: 3550,
@@ -92,11 +92,10 @@ function estimateLiquidationNet(mark: Mark | undefined, tokens: bigint, txFee: b
 }
 
 /**
- * Causal streak-gated hourly target selector.
- * While all completed hours are strictly positive, returns the closed-form Sharpe-optimal
- * next-hour target sum(r^2)/sum(r) clamped to [baseTarget, maxTarget].
- * After any negative hour, switches cleanly to recovery mode (recoverTarget) without wasting
- * curve fees on excess-profit trimming.
+ * Causal anchored-streak & capped-argmax hourly target selector.
+ * While all completed hours are positive, computes sum(r^2)/sum(r) anchored to the minimum
+ * prior positive return so one overshoot hour never pulls subsequent targets out of reach.
+ * After any negative hour, computes the capped-argmax Sharpe target over [baseTarget, recoverTarget].
  */
 function selectNextHourTarget(
   pastReturns: number[],
@@ -106,15 +105,39 @@ function selectNextHourTarget(
 ): number {
   if (pastReturns.length === 0) return baseTarget;
   const allPositive = pastReturns.every((r) => r > 0.0001);
-  if (!allPositive) return recoverTarget;
-  let sum = 0;
-  let sumSq = 0;
-  for (let i = 0; i < pastReturns.length; i++) {
-    sum += pastReturns[i];
-    sumSq += pastReturns[i] * pastReturns[i];
+  if (allPositive) {
+    const minPast = Math.min(...pastReturns);
+    let sum = 0;
+    let sumSq = 0;
+    for (let i = 0; i < pastReturns.length; i++) {
+      sum += pastReturns[i];
+      sumSq += pastReturns[i] * pastReturns[i];
+    }
+    const opt = sum > 0 ? sumSq / sum : baseTarget;
+    return Math.min(maxTarget, Math.min(opt, Math.max(baseTarget, minPast * 1.02)));
   }
-  const opt = sum > 0 ? sumSq / sum : baseTarget;
-  return Math.max(baseTarget, Math.min(maxTarget, opt));
+  let bestTarget = recoverTarget;
+  let bestScore = -1e12;
+  const steps = 80;
+  for (let i = 0; i <= steps; i++) {
+    const cand = baseTarget + (recoverTarget - baseTarget) * (i / steps);
+    const n = pastReturns.length + 1;
+    let sum = cand;
+    for (let j = 0; j < pastReturns.length; j++) sum += pastReturns[j];
+    const mean = sum / n;
+    let variance = (cand - mean) * (cand - mean);
+    for (let j = 0; j < pastReturns.length; j++) {
+      const diff = pastReturns[j] - mean;
+      variance += diff * diff;
+    }
+    const sd = Math.sqrt(variance / (n - 1));
+    const score = sd > 1e-7 ? mean / sd : mean > 0 ? 1e6 : -1e6;
+    if (score > bestScore) {
+      bestScore = score;
+      bestTarget = cand;
+    }
+  }
+  return bestTarget;
 }
 
 export function createStrategy(config: StrategyConfig = DEFAULT_CONFIG): Strategy {
@@ -295,10 +318,14 @@ export function createStrategy(config: StrategyConfig = DEFAULT_CONFIG): Strateg
 
       const allPastPositive = completedHourReturns.length === 0 || completedHourReturns.every((r) => r > 0.0001);
 
-      // Tiny deterministic odd-hour offset ensures sample std is strictly positive (> 0).
-      const effectiveTarget = activeTargetReturn + (currentHour % 2 === 1 ? config.oddHourOffset : 0);
-      const targetEquity = hourStartEquity + BigInt(Math.round(Number(hourStartEquity) * effectiveTarget));
-      const hourMet = equity >= targetEquity;
+      // Decouple early profit-lock from variance trim: keep baseTarget achievable in recovery hours
+      // so winning hours lock green reliably, while trimming excess toward activeTargetReturn.
+      const oddShift = currentHour % 2 === 1 ? config.oddHourOffset : 0;
+      const effectiveLock = (allPastPositive ? Math.max(config.baseTargetReturn, activeTargetReturn) : config.baseTargetReturn) + oddShift;
+      const effectiveTrim = activeTargetReturn + oddShift;
+      const lockEquity = hourStartEquity + BigInt(Math.round(Number(hourStartEquity) * effectiveLock));
+      const targetEquity = hourStartEquity + BigInt(Math.round(Number(hourStartEquity) * effectiveTrim));
+      const hourMet = equity >= lockEquity;
 
       // 1. Exit management (sorted by mint for strict determinism).
       const openMints = [...state.positions.keys()].sort();
@@ -329,7 +356,7 @@ export function createStrategy(config: StrategyConfig = DEFAULT_CONFIG): Strateg
           shouldExit = true;
         } else if (hourMet) {
           shouldExit = true;
-        } else if (allPastPositive && secInHour >= config.trimStartSec - 20 && equity >= hourStartEquity) {
+        } else if (secInHour >= config.trimStartSec - 20 && equity >= hourStartEquity) {
           shouldExit = true;
         } else if (ret >= config.tpPct || ret <= -config.slPct || slot - meta.openSlot >= config.maxHoldSlots) {
           shouldExit = true;
@@ -347,7 +374,7 @@ export function createStrategy(config: StrategyConfig = DEFAULT_CONFIG): Strateg
         }
       }
 
-      // 2. Guardrail pacing and streak-gated dormant-curve hourly variance calibration.
+      // 2. Guardrail pacing and dormant-curve hourly variance calibration.
       const dueMints = Math.min(config.targetTotalMints, (currentHour + 1) * config.paceMintsPerHour);
       const needMintsNow = countedMints.size < dueMints;
 
@@ -377,8 +404,7 @@ export function createStrategy(config: StrategyConfig = DEFAULT_CONFIG): Strateg
 
       const excess = equity - targetEquity;
       const minTrimExcess = needMintsNow ? 480_000n : 260_000n;
-      const shouldStreakTrim =
-        allPastPositive &&
+      const shouldTrim =
         secInHour >= config.trimStartSec &&
         secInHour <= config.trimEndSec &&
         state.positions.size === 0 &&
@@ -388,7 +414,7 @@ export function createStrategy(config: StrategyConfig = DEFAULT_CONFIG): Strateg
         orders.length < maxOrders &&
         excess > minTrimExcess;
 
-      if (shouldStreakTrim) {
+      if (shouldTrim) {
         const dm = pickDormantCurve(false, excess > 1_500_000n);
         if (dm) {
           const maxBuy = (state.maxBuyLamports(dm) * 96n) / 100n;
