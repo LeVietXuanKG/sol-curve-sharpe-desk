@@ -16,6 +16,7 @@ export interface StrategyConfig {
   maxHoldSlots: number;
   baseTargetReturn: number;
   maxTargetReturn: number;
+  recoverTargetReturn: number;
   oddHourOffset: number;
   trimStartSec: number;
   trimEndSec: number;
@@ -38,10 +39,11 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   slPct: 0.14,
   maxHoldSlots: 900,
   baseTargetReturn: 0.0015,
-  maxTargetReturn: 0.0030,
+  maxTargetReturn: 0.0033,
+  recoverTargetReturn: 0.0030,
   oddHourOffset: 0.0000015,
   trimStartSec: 3360,
-  trimEndSec: 3545,
+  trimEndSec: 3550,
   paceMintsPerHour: 4,
   targetTotalMints: 24,
 };
@@ -90,38 +92,29 @@ function estimateLiquidationNet(mark: Mark | undefined, tokens: bigint, txFee: b
 }
 
 /**
- * Causal capped-argmax target selector for hourly Sharpe consistency.
- * Evaluates candidate next-hour return targets in [0.04%, maxTarget] against realized
- * prior hourly returns and anchors smoothly when all prior hours are positive.
+ * Causal streak-gated hourly target selector.
+ * While all completed hours are strictly positive, returns the closed-form Sharpe-optimal
+ * next-hour target sum(r^2)/sum(r) clamped to [baseTarget, maxTarget].
+ * After any negative hour, switches cleanly to recovery mode (recoverTarget) without wasting
+ * curve fees on excess-profit trimming.
  */
-function selectNextHourTarget(pastReturns: number[], baseTarget: number, maxTarget: number): number {
+function selectNextHourTarget(
+  pastReturns: number[],
+  baseTarget: number,
+  maxTarget: number,
+  recoverTarget: number,
+): number {
   if (pastReturns.length === 0) return baseTarget;
-  const minPast = Math.min(...pastReturns);
-  let bestTarget = baseTarget;
-  let bestScore = -1e12;
-  const steps = 100;
-  for (let i = 0; i <= steps; i++) {
-    const cand = 0.0004 + (maxTarget - 0.0004) * (i / steps);
-    const n = pastReturns.length + 1;
-    let sum = cand;
-    for (let j = 0; j < pastReturns.length; j++) sum += pastReturns[j];
-    const mean = sum / n;
-    let variance = (cand - mean) * (cand - mean);
-    for (let j = 0; j < pastReturns.length; j++) {
-      const diff = pastReturns[j] - mean;
-      variance += diff * diff;
-    }
-    const sd = Math.sqrt(variance / (n - 1));
-    const score = sd > 1e-7 ? mean / sd : mean > 0 ? 1e6 : -1e6;
-    if (score > bestScore) {
-      bestScore = score;
-      bestTarget = cand;
-    }
+  const allPositive = pastReturns.every((r) => r > 0.0001);
+  if (!allPositive) return recoverTarget;
+  let sum = 0;
+  let sumSq = 0;
+  for (let i = 0; i < pastReturns.length; i++) {
+    sum += pastReturns[i];
+    sumSq += pastReturns[i] * pastReturns[i];
   }
-  if (minPast > 0) {
-    return Math.min(bestTarget, Math.max(baseTarget, minPast * 1.02));
-  }
-  return bestTarget;
+  const opt = sum > 0 ? sumSq / sum : baseTarget;
+  return Math.max(baseTarget, Math.min(maxTarget, opt));
 }
 
 export function createStrategy(config: StrategyConfig = DEFAULT_CONFIG): Strategy {
@@ -216,6 +209,7 @@ export function createStrategy(config: StrategyConfig = DEFAULT_CONFIG): Strateg
           completedHourReturns,
           config.baseTargetReturn,
           config.maxTargetReturn,
+          config.recoverTargetReturn,
         );
         currentHour = hourIdx;
         hourStartEquity = equity;
@@ -299,6 +293,8 @@ export function createStrategy(config: StrategyConfig = DEFAULT_CONFIG): Strateg
       let freeCash = state.freeCashLamports();
       let openSlots = maxOpen - state.committedPositionCount();
 
+      const allPastPositive = completedHourReturns.length === 0 || completedHourReturns.every((r) => r > 0.0001);
+
       // Tiny deterministic odd-hour offset ensures sample std is strictly positive (> 0).
       const effectiveTarget = activeTargetReturn + (currentHour % 2 === 1 ? config.oddHourOffset : 0);
       const targetEquity = hourStartEquity + BigInt(Math.round(Number(hourStartEquity) * effectiveTarget));
@@ -333,7 +329,7 @@ export function createStrategy(config: StrategyConfig = DEFAULT_CONFIG): Strateg
           shouldExit = true;
         } else if (hourMet) {
           shouldExit = true;
-        } else if (secInHour >= config.trimStartSec - 20 && equity >= hourStartEquity) {
+        } else if (allPastPositive && secInHour >= config.trimStartSec - 20 && equity >= hourStartEquity) {
           shouldExit = true;
         } else if (ret >= config.tpPct || ret <= -config.slPct || slot - meta.openSlot >= config.maxHoldSlots) {
           shouldExit = true;
@@ -351,7 +347,7 @@ export function createStrategy(config: StrategyConfig = DEFAULT_CONFIG): Strateg
         }
       }
 
-      // 2. Guardrail pacing and dormant-curve hourly variance calibration.
+      // 2. Guardrail pacing and streak-gated dormant-curve hourly variance calibration.
       const dueMints = Math.min(config.targetTotalMints, (currentHour + 1) * config.paceMintsPerHour);
       const needMintsNow = countedMints.size < dueMints;
 
@@ -379,63 +375,59 @@ export function createStrategy(config: StrategyConfig = DEFAULT_CONFIG): Strateg
         return bestMint;
       };
 
-      if (
-        needMintsNow &&
-        secInHour >= config.trimStartSec &&
-        secInHour <= config.trimEndSec - 15 &&
-        openSlots > 0 &&
-        trimInFlight.size === 0 &&
-        orders.length < maxOrders
-      ) {
-        const excess = equity - targetEquity;
-        if (excess <= 480_000n) {
-          const dm = pickDormantCurve(true, false);
-          if (dm && freeCash > 11_000_000n) {
-            const spend = 10_300_000n;
-            orders.push({ side: 'buy', mint: dm, quote_lamports: spend, max_slippage_bps: 300 });
-            trimInFlight.add(dm);
-            freeCash -= spend + txFee;
-            openSlots -= 1;
-          }
-        }
-      }
-
-      if (
+      const excess = equity - targetEquity;
+      const minTrimExcess = needMintsNow ? 480_000n : 260_000n;
+      const shouldStreakTrim =
+        allPastPositive &&
         secInHour >= config.trimStartSec &&
         secInHour <= config.trimEndSec &&
         state.positions.size === 0 &&
         state.pending.size === 0 &&
         openSlots > 0 &&
         trimInFlight.size === 0 &&
-        orders.length < maxOrders
-      ) {
-        const excess = equity - targetEquity;
-        const minExcess = needMintsNow ? 480_000n : 260_000n;
-        if (excess > minExcess) {
-          const dm = pickDormantCurve(false, excess > 1_500_000n);
-          if (dm) {
-            const maxBuy = (state.maxBuyLamports(dm) * 96n) / 100n;
-            const netExcess = excess - 2n * txFee;
-            if (netExcess > 40_000n) {
-              let spend = (netExcess * 10_000n) / 248n;
-              if (
-                needMintsNow &&
-                countedMints.size + 1 < dueMints &&
-                spend > 22_000_000n &&
-                secInHour < config.trimEndSec - 40
-              ) {
-                spend = 10_400_000n;
-              }
-              if (spend > maxBuy) spend = maxBuy;
-              if (spend > freeCash - 3n * txFee) spend = freeCash - 3n * txFee;
-              if (spend >= 10_200_000n || (!needMintsNow && spend >= 1_500_000n)) {
-                orders.push({ side: 'buy', mint: dm, quote_lamports: spend, max_slippage_bps: 300 });
-                trimInFlight.add(dm);
-                freeCash -= spend + txFee;
-                openSlots -= 1;
-              }
+        orders.length < maxOrders &&
+        excess > minTrimExcess;
+
+      if (shouldStreakTrim) {
+        const dm = pickDormantCurve(false, excess > 1_500_000n);
+        if (dm) {
+          const maxBuy = (state.maxBuyLamports(dm) * 96n) / 100n;
+          const netExcess = excess - 2n * txFee;
+          if (netExcess > 40_000n) {
+            let spend = (netExcess * 10_000n) / 248n;
+            if (
+              needMintsNow &&
+              countedMints.size + 1 < dueMints &&
+              spend > 22_000_000n &&
+              secInHour < config.trimEndSec - 40
+            ) {
+              spend = 10_400_000n;
+            }
+            if (spend > maxBuy) spend = maxBuy;
+            if (spend > freeCash - 3n * txFee) spend = freeCash - 3n * txFee;
+            if (spend >= 10_200_000n || (!needMintsNow && spend >= 1_500_000n)) {
+              orders.push({ side: 'buy', mint: dm, quote_lamports: spend, max_slippage_bps: 300 });
+              trimInFlight.add(dm);
+              freeCash -= spend + txFee;
+              openSlots -= 1;
             }
           }
+        }
+      } else if (
+        needMintsNow &&
+        secInHour >= config.trimStartSec - 20 &&
+        secInHour <= config.trimEndSec - 15 &&
+        openSlots > 0 &&
+        trimInFlight.size === 0 &&
+        orders.length < maxOrders
+      ) {
+        const dm = pickDormantCurve(true, false);
+        if (dm && freeCash > 11_000_000n) {
+          const spend = 10_300_000n;
+          orders.push({ side: 'buy', mint: dm, quote_lamports: spend, max_slippage_bps: 300 });
+          trimInFlight.add(dm);
+          freeCash -= spend + txFee;
+          openSlots -= 1;
         }
       }
 
